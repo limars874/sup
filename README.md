@@ -1,5 +1,7 @@
 # `sup` 脚本使用说明
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 > 语言: 中文 | [English](README.en.md)
 
 统一脚本位于各项目根目录（例如 `thrift-demo/sup`），用于替代 PM2 式的进程管理，给 AI IDE 或本地开发者提供一致的“启动/调试/停止”入口。灵感来自 [Claude Code 社区](https://www.reddit.com/r/ClaudeCode/comments/1oivs81/claude_code_is_a_beast_tips_from_6_months_of/) 的经验贴：作者的 JS 全栈项目后端可以用 PM2 轻松托管，但 Go/Rust/Python 等非 Node.js 后端缺乏类似体验，于是我们基于 Supervisor 编写了 `sup`：日志与配置随项目存储，启动命令完全自定义；若仍是前端/Node.js 场景，也可以继续用 PM2 或直接复用本脚本。脚本依赖 `supervisord`、`supervisorctl` 以及系统自带的 `ps`/`awk`，无需额外安装包。

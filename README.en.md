@@ -1,5 +1,7 @@
 # `sup` Script Usage Guide
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 > Language: [中文](README.md) | English
 
 A unified script located in each project's root directory (e.g., `thrift-demo/sup`) to replace PM2-style process management, providing AI IDEs and local developers with a consistent "start/debug/stop" interface. Inspired by a post from the [Claude Code community](https://www.reddit.com/r/ClaudeCode/comments/1oivs81/claude_code_is_a_beast_tips_from_6_months_of/): the author's JS full-stack project backend could easily be managed with PM2, but Go/Rust/Python and other non-Node.js backends lacked a similar experience. Therefore, we built `sup` based on Supervisor: logs and configurations are stored with the project, with fully customizable startup commands. If you're still in a frontend/Node.js scenario, you can continue to use PM2 or directly reuse this script. The script depends on `supervisord`, `supervisorctl`, and system built-in tools like `ps`/`awk`, with no additional packages required.
