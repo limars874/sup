@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SUP_HOME="$HOME/.supervisor"
+SUP_CONF="$SUP_HOME/supervisord.conf"
+CONF_DIR="$SUP_HOME/conf.d"
+SOCK="/tmp/supervisor.sock"
+PROGRAM_CONF=${PROGRAM_CONF:-"supervisor.conf"}
+
+usage() {
+  cat <<'USAGE' >&2
+用法: ./sup <command> [options]
+commands:
+  init [--force]
+  new <program>
+  register [--config <file>] [--name <program>]
+  start [--config <file>] [--name <program>]
+  stop [--config <file>] [--name <program>]
+  restart [--config <file>] [--name <program>]
+  delete [--config <file>] [--name <program>]
+  status|logs [--config <file>] [--name <program>]
+  list
+  reload
+USAGE
+  exit 1
+}
+
+ensure_supervisord() {
+  if ! pgrep -f "supervisord" >/dev/null 2>&1; then
+    [[ -f "$SUP_CONF" ]] || init_supervisor
+    supervisord -c "$SUP_CONF"
+  fi
+}
+
+init_supervisor() {
+  mkdir -p "$CONF_DIR"
+  cat > "$SUP_CONF" <<CONF
+[supervisord]
+logfile=/tmp/supervisord.log
+pidfile=/tmp/supervisord.pid
+nodaemon=false
+
+[unix_http_server]
+file=$SOCK
+chmod=0700
+
+[supervisorctl]
+serverurl=unix://$SOCK
+
+[rpcinterface:supervisor]
+supervisor.rpcinterface_factory = supervisor.rpcinterface:make_main_rpcinterface
+
+[include]
+files = $CONF_DIR/*.conf
+CONF
+}
+
+require_conf() {
+  local cfg="$1"
+  [[ -f "$cfg" ]] || { echo "sup: 未找到 $cfg" >&2; exit 1; }
+}
+
+program_name_from_conf() {
+  local cfg="$1"
+  local name
+  name=$(grep -Eo '^\[program:[^]]+\]' "$cfg" | head -n1 | sed 's/\[program://;s/\]//')
+  [[ -n "$name" ]] || { echo "sup: $cfg 中缺少 [program:...]" >&2; exit 1; }
+  echo "$name"
+}
+
+ensure_registered() {
+  local cfg="$1" name="$2"
+  local link="$CONF_DIR/$name.conf"
+  local need_reload=0
+  mkdir -p "$CONF_DIR"
+  if [[ "$cfg" != /* ]]; then
+    cfg="$PWD/$cfg"
+  fi
+  if [[ ! -L "$link" || "$(readlink "$link" 2>/dev/null)" != "$cfg" ]]; then
+    ln -sf "$cfg" "$link"
+    need_reload=1
+  fi
+  if [[ $need_reload -eq 1 ]]; then
+    ensure_supervisord
+    supervisorctl -c "$SUP_CONF" reread
+    supervisorctl -c "$SUP_CONF" update
+  fi
+}
+
+print_with_stats() {
+  local name="$1" status="$2" info="$3"
+  local pid_value="" stats="-/-"
+  local clean_info="$info"
+  if [[ $status == RUNNING ]]; then
+    pid_value=$(echo "$info" | awk '{for(i=1;i<=NF;i++) if($i=="pid") {gsub(",", "", $(i+1)); print $(i+1); break}}')
+    if [[ -n $pid_value ]]; then
+      local cpu rss_kb mem
+      cpu=$(ps -p "$pid_value" -o %cpu= 2>/dev/null | tr -d ' ')
+      rss_kb=$(ps -p "$pid_value" -o rss= 2>/dev/null | tr -d ' ')
+      if [[ -n $rss_kb ]]; then
+        mem=$(awk "BEGIN {printf \"%.1fMB\", $rss_kb/1024}")
+      else
+        mem="-"
+      fi
+      stats="${cpu:-0}%/${mem:- -}"
+    fi
+    clean_info=$(echo "$info" | sed 's/pid [^,]*,//')
+  fi
+  printf "%-24s %-8s PID=%-6s CPU/MEM=%-12s %s\n" "$name" "$status" "${pid_value:--}" "$stats" "${clean_info:-$info}"
+}
+
+resolve_target() {
+  TARGET_CONF="$PROGRAM_CONF"
+  TARGET_NAME=""
+  TARGET_MODE=""
+  local config_specified=0
+  local positional=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --config)
+        TARGET_CONF="$2"
+        config_specified=1
+        shift 2 ;;
+      --name)
+        TARGET_NAME="$2"
+        shift 2 ;;
+      --)
+        shift
+        positional+=("$@")
+        break ;;
+      --help)
+        usage ;;
+      *)
+        positional+=("$1")
+        shift ;;
+    esac
+  done
+  if [[ -z "$TARGET_NAME" && ${#positional[@]} -gt 0 ]]; then
+    TARGET_NAME=${positional[0]}
+  fi
+  if [[ $config_specified -eq 1 ]]; then
+    [[ "$TARGET_CONF" != /* ]] && TARGET_CONF="$PWD/$TARGET_CONF"
+    require_conf "$TARGET_CONF"
+    local conf_name=$(program_name_from_conf "$TARGET_CONF")
+    if [[ -n "$TARGET_NAME" && "$TARGET_NAME" != "$conf_name" ]]; then
+      echo "sup: --name 与配置中的 program 不一致 ($TARGET_NAME != $conf_name)" >&2
+      exit 1
+    fi
+    TARGET_NAME=${TARGET_NAME:-$conf_name}
+    TARGET_MODE="local"
+  else
+    if [[ -f "$PROGRAM_CONF" ]]; then
+      local conf_name=$(program_name_from_conf "$PROGRAM_CONF")
+      if [[ -z "$TARGET_NAME" || "$TARGET_NAME" == "$conf_name" ]]; then
+        TARGET_CONF="$PROGRAM_CONF"
+        TARGET_NAME=$conf_name
+        TARGET_MODE="local"
+      else
+        TARGET_CONF=""
+        TARGET_MODE="global"
+      fi
+    else
+      if [[ -z "$TARGET_NAME" ]]; then
+        echo "sup: 找不到 supervisor.conf, 需要 --config 或 --name" >&2
+        exit 1
+      fi
+      TARGET_CONF=""
+      TARGET_MODE="global"
+    fi
+  fi
+}
+
+cmd=${1:-}
+[[ -n "$cmd" ]] || usage
+shift || true
+case "$cmd" in
+  init)
+    force=0
+    if [[ ${1:-} == "--force" ]]; then force=1; shift; fi
+    if [[ -e "$SUP_CONF" && $force -ne 1 ]]; then
+      echo "sup: $SUP_CONF 已存在，使用 --force 覆盖" >&2
+      exit 1
+    fi
+    mkdir -p "$SUP_HOME" "$CONF_DIR"
+    init_supervisor
+    ensure_supervisord
+    ;;
+  new)
+    program=${1:-}; shift || true
+    [[ -n "$program" ]] || { echo "sup: 缺少 program 名" >&2; exit 1; }
+    [[ ! -e "$PROGRAM_CONF" ]] || { echo "sup: $PROGRAM_CONF 已存在" >&2; exit 1; }
+    mkdir -p logs
+    project_root="$PWD"
+    cat > "$PROGRAM_CONF" <<CONF
+[program:$program]
+command=echo "请替换为实际启动命令"
+directory=$project_root
+autostart=false
+startsecs=3
+startretries=3
+stopasgroup=true
+killasgroup=true
+stdout_logfile=$project_root/logs/stdout.log
+stderr_logfile=$project_root/logs/stderr.log
+stdout_logfile_maxbytes=50MB
+stdout_logfile_backups=3
+stderr_logfile_maxbytes=50MB
+stderr_logfile_backups=3
+redirect_stderr=true
+autorestart=false
+environment=PATH="$PATH",HOME="$HOME"
+CONF
+    ;;
+  start)
+    resolve_target "$@"
+    if [[ "$TARGET_MODE" == "local" ]]; then
+      ensure_registered "$TARGET_CONF" "$TARGET_NAME"
+    fi
+    ensure_supervisord
+    supervisorctl -c "$SUP_CONF" start "$TARGET_NAME"
+    ;;
+  register)
+    resolve_target "$@"
+    if [[ "$TARGET_MODE" != "local" ]]; then
+      echo "sup: register 需要本地或 --config 配置" >&2
+      exit 1
+    fi
+    ensure_registered "$TARGET_CONF" "$TARGET_NAME"
+    ;;
+  restart)
+    resolve_target "$@"
+    if [[ "$TARGET_MODE" == "local" ]]; then
+      ensure_registered "$TARGET_CONF" "$TARGET_NAME"
+    fi
+    ensure_supervisord
+    supervisorctl -c "$SUP_CONF" restart "$TARGET_NAME"
+    ;;
+  stop)
+    resolve_target "$@"
+    ensure_supervisord
+    supervisorctl -c "$SUP_CONF" stop "$TARGET_NAME"
+    ;;
+  delete)
+    resolve_target "$@"
+    ensure_supervisord
+    supervisorctl -c "$SUP_CONF" stop "$TARGET_NAME" || true
+    rm -f "$CONF_DIR/$TARGET_NAME.conf"
+    supervisorctl -c "$SUP_CONF" reread || true
+    supervisorctl -c "$SUP_CONF" update || true
+    ;;
+  status|logs)
+    action=$cmd
+    resolve_target "$@"
+    ensure_supervisord
+    if [[ "$action" == logs ]]; then
+      supervisorctl -c "$SUP_CONF" tail -f "$TARGET_NAME"
+    else
+      if status_line=$(supervisorctl -c "$SUP_CONF" status "$TARGET_NAME" 2>&1); then
+        read -r name status rest <<<"$status_line"
+        print_with_stats "$name" "$status" "$rest"
+      else
+        read -r name status rest <<<"$status_line"
+        print_with_stats "$name" "$status" "$rest"
+      fi
+    fi
+    ;;
+  list)
+    ensure_supervisord
+    while read -r name status rest; do
+      [[ -z $name ]] && continue
+      print_with_stats "$name" "$status" "$rest"
+    done < <(supervisorctl -c "$SUP_CONF" status)
+    ;;
+  reload)
+    ensure_supervisord
+    supervisorctl -c "$SUP_CONF" reread
+    supervisorctl -c "$SUP_CONF" update
+    ;;
+  *) usage;;
+esac
